@@ -22,7 +22,9 @@ import com.liuji.xiaoqi.data.frame.FrameSearchCursor
 import com.liuji.xiaoqi.data.frame.FrameSearchHit
 import com.liuji.xiaoqi.data.frame.TimelineItem
 import com.liuji.xiaoqi.data.frame.UiFrameSnapshot
+import com.liuji.xiaoqi.ui.frame.FRAME_BROWSE_RECENT_ID
 import com.liuji.xiaoqi.ui.frame.FrameBrowseCategory
+import com.liuji.xiaoqi.frame.AccessibilityWatchdog
 import com.liuji.xiaoqi.frame.FrameBlacklistItem
 import com.liuji.xiaoqi.frame.FrameBlacklistStore
 import com.liuji.xiaoqi.frame.FrameCaptureAccessibilityService
@@ -32,6 +34,7 @@ import com.liuji.xiaoqi.hindsight.HindsightIconStore
 import com.liuji.xiaoqi.hindsight.HindsightSync
 import com.liuji.xiaoqi.hindsight.WebDavAccount
 import com.liuji.xiaoqi.hindsight.db.HindsightDatabase
+import com.liuji.xiaoqi.ui.theme.Accent
 import com.liuji.xiaoqi.ui.theme.ThemeMode
 import com.liuji.xiaoqi.ui.theme.ThemePrefs
 import com.liuji.xiaoqi.ima.ImaSyncPrefs
@@ -44,6 +47,7 @@ import java.time.temporal.ChronoUnit
 import java.time.temporal.TemporalAdjusters
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -128,8 +132,19 @@ enum class DataSource {
     HINDSIGHT_CLOUD,
 }
 
+/** 冷启动无障碍引导弹窗类型 */
+enum class AccessibilityPromptKind {
+    NONE,
+    /** 名单未开：引导首次开启 */
+    NEED_ENABLE,
+    /** 名单开着但未绑定：引导关开一次 */
+    STALE,
+}
+
 data class UsageUiState(
     val hasPermission: Boolean = false,
+    /** 已完成至少一次使用情况权限探测；未完成前不要画「去开启权限」页，否则会闪一下 */
+    val permissionResolved: Boolean = false,
     val screen: AppScreen = AppScreen.DASHBOARD,
     val dataSource: DataSource = DataSource.PHONE,
     val period: StatsPeriod = StatsPeriod.DAY,
@@ -152,7 +167,13 @@ data class UsageUiState(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val frameRecordingEnabled: Boolean = false,
     val frameInterval: FrameInterval = FrameInterval.S30,
+    /** 无障碍真正可用（已绑定 / 本进程已连接） */
     val accessibilityEnabled: Boolean = false,
+    /** Secure 名单仍开着但未真正绑定（经延迟确认，避免冷启动误报） */
+    val accessibilityStale: Boolean = false,
+    /** 冷启动无障碍引导弹窗；用户取消后本进程内不再弹，恢复正常后再失效会重新弹 */
+    val accessibilityPrompt: AccessibilityPromptKind = AccessibilityPromptKind.NONE,
+    val accessibilityPromptDismissed: Boolean = false,
     /** 系统仍挂着升级前的旧无障碍组件，需引导改开「留迹画面记录」 */
     val accessibilityLegacyListed: Boolean = false,
     val frameCount: Long = 0,
@@ -234,7 +255,12 @@ class UsageViewModel(application: Application) : AndroidViewModel(application) {
     private val hindsightIcons = HindsightIconStore(application)
 
     private val _state = MutableStateFlow(
-        UsageUiState(themeMode = ThemePrefs.read(application)),
+        UsageUiState(
+            themeMode = ThemePrefs.read(application),
+            // 同步探测，避免首帧 hasPermission=false 画出权限页再切走造成闪屏
+            hasPermission = repository.hasUsageAccess(),
+            permissionResolved = true,
+        ),
     )
     val state: StateFlow<UsageUiState> = _state.asStateFlow()
 
@@ -256,15 +282,27 @@ class UsageViewModel(application: Application) : AndroidViewModel(application) {
     private var frameSearchCountJob: Job? = null
     private var frameSearchCursor: FrameSearchCursor? = null
     private var frameSearchParams: FrameSearchParams? = null
+    /** 冷启动时名单已开、服务尚未绑上会短暂像 stale；延迟确认后再提示 */
+    private var accessibilityStaleConfirmJob: Job? = null
 
     init {
         // refreshPermissionAndData() 内部已调用 loadSettings()，避免启动期双倍 Room IO
         refreshPermissionAndData()
+        AccessibilityWatchdog.onServiceConnectedListener = {
+            applyAccessibilitySnapshot(getApplication(), notifyIfStale = false)
+        }
         viewModelScope.launch {
             repository.frameFtsProgress().collect { progress ->
                 _state.update { it.copy(frameFtsProgress = progress) }
             }
         }
+    }
+
+    override fun onCleared() {
+        if (AccessibilityWatchdog.onServiceConnectedListener != null) {
+            AccessibilityWatchdog.onServiceConnectedListener = null
+        }
+        super.onCleared()
     }
 
     fun refreshPermissionAndData() {
@@ -273,10 +311,10 @@ class UsageViewModel(application: Application) : AndroidViewModel(application) {
         _state.update {
             it.copy(
                 hasPermission = granted,
-                accessibilityEnabled = FrameCaptureAccessibilityService.isEnabled(app),
-                accessibilityLegacyListed = FrameCaptureAccessibilityService.isLegacyServiceListed(app),
+                permissionResolved = true,
             )
         }
+        applyAccessibilitySnapshot(app, notifyIfStale = true)
         loadSettings()
         if (_state.value.dataSource == DataSource.HINDSIGHT_CLOUD) {
             reload()
@@ -286,6 +324,113 @@ class UsageViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(loading = false, summary = null) }
         }
     }
+
+    /**
+     * 无障碍状态唯一入口。
+     * - 未配置（名单没有）：冷启动弹 NEED_ENABLE
+     * - 假开着（名单有但未连接）：延迟确认后弹 STALE
+     * - 用户点取消后本进程内不再弹；服务真正连上后清状态
+     */
+    private fun applyAccessibilitySnapshot(app: Application, notifyIfStale: Boolean = false) {
+        val snap = AccessibilityWatchdog.snapshot(app)
+        val connected = FrameCaptureAccessibilityService.isServiceConnected()
+        val ok = connected || snap.operational
+
+        if (ok) {
+            accessibilityStaleConfirmJob?.cancel()
+            accessibilityStaleConfirmJob = null
+            val hadPrompt = _state.value.accessibilityPrompt != AccessibilityPromptKind.NONE ||
+                _state.value.accessibilityStale
+            _state.update {
+                it.copy(
+                    accessibilityEnabled = true,
+                    accessibilityStale = false,
+                    accessibilityPrompt = AccessibilityPromptKind.NONE,
+                    accessibilityPromptDismissed = false,
+                    accessibilityLegacyListed = snap.legacyListed,
+                )
+            }
+            if (hadPrompt || connected) {
+                AccessibilityWatchdog.clearStaleNotification(app)
+            }
+            return
+        }
+
+        _state.update {
+            it.copy(
+                accessibilityEnabled = false,
+                accessibilityLegacyListed = snap.legacyListed,
+            )
+        }
+
+        // 名单都没有 → 未配置，可立刻引导（Secure 名单可靠，无需防抖）
+        if (!snap.listed) {
+            accessibilityStaleConfirmJob?.cancel()
+            accessibilityStaleConfirmJob = null
+            offerAccessibilityPrompt(AccessibilityPromptKind.NEED_ENABLE)
+            return
+        }
+
+        // 名单有、未连上：可能冷启动尚未 bind，延迟确认
+        if (_state.value.accessibilityStale ||
+            _state.value.accessibilityPrompt == AccessibilityPromptKind.STALE
+        ) {
+            if (notifyIfStale && !_state.value.accessibilityPromptDismissed) {
+                AccessibilityWatchdog.checkAndNotify(app, forceNotify = false)
+            }
+            return
+        }
+        if (accessibilityStaleConfirmJob?.isActive == true) return
+        val shouldNotify = notifyIfStale
+        accessibilityStaleConfirmJob = viewModelScope.launch {
+            delay(STALE_CONFIRM_DELAY_MS)
+            val again = AccessibilityWatchdog.snapshot(app)
+            val againConnected = FrameCaptureAccessibilityService.isServiceConnected()
+            if (againConnected || again.operational) {
+                _state.update {
+                    it.copy(
+                        accessibilityEnabled = true,
+                        accessibilityStale = false,
+                        accessibilityPrompt = AccessibilityPromptKind.NONE,
+                        accessibilityPromptDismissed = false,
+                        accessibilityLegacyListed = again.legacyListed,
+                    )
+                }
+                AccessibilityWatchdog.clearStaleNotification(app)
+                return@launch
+            }
+            if (!again.listed) {
+                offerAccessibilityPrompt(AccessibilityPromptKind.NEED_ENABLE)
+                return@launch
+            }
+            _state.update {
+                it.copy(
+                    accessibilityEnabled = false,
+                    accessibilityStale = true,
+                    accessibilityLegacyListed = again.legacyListed,
+                )
+            }
+            offerAccessibilityPrompt(AccessibilityPromptKind.STALE)
+            if (shouldNotify && !_state.value.accessibilityPromptDismissed) {
+                AccessibilityWatchdog.checkAndNotify(app, forceNotify = false)
+            }
+        }
+    }
+
+    private fun offerAccessibilityPrompt(kind: AccessibilityPromptKind) {
+        if (kind == AccessibilityPromptKind.NONE) return
+        _state.update { s ->
+            // 已点过取消：只更新 kind（设置页文案），不再强弹
+            s.copy(accessibilityPrompt = kind)
+        }
+    }
+
+    fun dismissAccessibilityPrompt() {
+        _state.update { it.copy(accessibilityPromptDismissed = true) }
+    }
+
+    /** 去系统无障碍授权；不标记取消，返回后若仍未开启弹窗可继续留着 */
+    fun openAccessibilitySettingsFromPrompt(): Intent = openAccessibilitySettings()
 
     fun setDataSource(source: DataSource) {
         if (_state.value.dataSource == source) return
@@ -434,15 +579,13 @@ class UsageViewModel(application: Application) : AndroidViewModel(application) {
     fun onAppResume() {
         val granted = repository.hasUsageAccess()
         val app = getApplication<Application>()
-        val a11y = FrameCaptureAccessibilityService.isEnabled(app)
-        val legacy = FrameCaptureAccessibilityService.isLegacyServiceListed(app)
         _state.update {
             it.copy(
                 hasPermission = granted,
-                accessibilityEnabled = a11y,
-                accessibilityLegacyListed = legacy,
+                permissionResolved = true,
             )
         }
+        applyAccessibilitySnapshot(app, notifyIfStale = true)
         val s = _state.value
         when (s.dataSource) {
             DataSource.PHONE -> {
@@ -1129,16 +1272,23 @@ class UsageViewModel(application: Application) : AndroidViewModel(application) {
                 repository.updateFrameSettings(enabled, interval)
             }
             _state.update { it.copy(frameRecordingEnabled = enabled) }
-            if (enabled && !FrameCaptureAccessibilityService.isEnabled(getApplication())) {
+            val app = getApplication<Application>()
+            val snap = AccessibilityWatchdog.snapshot(app)
+            if (enabled && !snap.operational) {
                 _state.update {
                     it.copy(
-                        message = "请先在系统无障碍中开启「留迹画面记录」" +
-                            if (FrameCaptureAccessibilityService.isLegacyServiceListed(getApplication())) {
-                                "；若仍开着旧的「留迹」项请先关闭再开本项"
-                            } else {
-                                ""
-                            },
+                        message = when {
+                            snap.stale ->
+                                "无障碍已失效（开关可能仍显示开启）。请到系统设置关掉再打开「留迹画面记录」。"
+                            snap.legacyListed ->
+                                "请先在系统无障碍中开启「留迹画面记录」；若仍开着旧的「留迹」项请先关闭再开本项"
+                            else ->
+                                "请先在系统无障碍中开启「留迹画面记录」"
+                        },
                     )
+                }
+                if (snap.stale) {
+                    AccessibilityWatchdog.checkAndNotify(app, forceNotify = true)
                 }
             }
             FrameRecorderService.syncWithSettings(getApplication(), enabled)
@@ -1400,6 +1550,37 @@ class UsageViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** 调整画面记录分区顺序（不含「最近使用」）；同步写入分类 sort_order。 */
+    fun reorderFrameBrowseCategories(orderedIds: List<String>) {
+        if (orderedIds.isEmpty()) return
+        viewModelScope.launch {
+            _state.update { s ->
+                val recent = s.frameBrowseCategories.filter {
+                    it.categoryId == FRAME_BROWSE_RECENT_ID
+                }
+                val byId = s.frameBrowseCategories
+                    .filter { it.categoryId != FRAME_BROWSE_RECENT_ID }
+                    .associateBy { it.categoryId }
+                val reordered = orderedIds.mapNotNull { byId[it] }
+                val leftover = byId.values.filter { it.categoryId !in orderedIds.toSet() }
+                s.copy(frameBrowseCategories = recent + reordered + leftover)
+            }
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    repository.categories.reorderCategories(orderedIds)
+                }
+                if (_state.value.categoriesUi.categoriesWithApps.isNotEmpty()) {
+                    loadCategoriesData()
+                }
+            }.onFailure { e ->
+                _state.update {
+                    it.copy(error = e.message ?: "调整分区顺序失败")
+                }
+                loadFrameBrowseData()
+            }
+        }
+    }
+
     fun loadFrameBrowseData() {
         if (_state.value.frameBrowseLoading) return
         viewModelScope.launch {
@@ -1425,8 +1606,22 @@ class UsageViewModel(application: Application) : AndroidViewModel(application) {
                             categoryColor = a?.categoryColor ?: Categories.Other.color,
                         )
                     }
+                    val byPkg = items.associateBy { it.packageName }
+                    val recentPkgs = repository.recentFramePackages(8)
+                    val recentApps = recentPkgs.mapNotNull { byPkg[it] }
+                    val recentSection = if (recentApps.isEmpty()) {
+                        null
+                    } else {
+                        FrameBrowseCategory(
+                            categoryId = FRAME_BROWSE_RECENT_ID,
+                            categoryName = "最近使用",
+                            categoryColor = Accent,
+                            apps = recentApps,
+                            totalFrameCount = recentApps.sumOf { it.millis },
+                        )
+                    }
                     val catOrder = repository.categories.listCategoriesWithCounts()
-                    catOrder.mapNotNull { cat ->
+                    val byCategory = catOrder.mapNotNull { cat ->
                         val apps = items
                             .filter { it.categoryId == cat.id }
                             .sortedByDescending { it.millis }
@@ -1442,6 +1637,7 @@ class UsageViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         }
                     }
+                    listOfNotNull(recentSection) + byCategory
                 }
             }.onSuccess { cats ->
                 _state.update {
@@ -2033,21 +2229,17 @@ class UsageViewModel(application: Application) : AndroidViewModel(application) {
             val privacyApps = withContext(Dispatchers.IO) { repository.listPrivacyApps() }
             val account = hindsightSync.account()
             val lastSync = withContext(Dispatchers.IO) { hindsightSync.lastSyncAt() }
-            // IO 结束后再读一次，避免并发旧协程覆盖 onAppResume 的最新值
             val app = getApplication<Application>()
-            val a11y = FrameCaptureAccessibilityService.isEnabled(app)
-            val legacy = FrameCaptureAccessibilityService.isLegacyServiceListed(app)
             val themeMode = ThemeMode.fromStorage(settings.themeMode)
             // 把库里的主题同步到启动用缓存（升级后首次打开也能对上）
             ThemePrefs.write(app, themeMode)
             ThemePrefs.applyNightMode(app, themeMode)
+            // 切勿在这里写 accessibilityStale：会绕过防抖，数据加载前后各刷一次造成弹窗闪一下
             _state.update {
                 it.copy(
                     themeMode = themeMode,
                     frameRecordingEnabled = settings.frameRecordingEnabled,
                     frameInterval = FrameInterval.fromMillis(settings.frameIntervalMs),
-                    accessibilityEnabled = a11y,
-                    accessibilityLegacyListed = legacy,
                     frameCount = count,
                     frameBlacklist = blacklist.first,
                     frameBlacklistPending = blacklist.second,
@@ -2058,6 +2250,7 @@ class UsageViewModel(application: Application) : AndroidViewModel(application) {
                     hindsightLastSync = lastSync,
                 )
             }
+            applyAccessibilitySnapshot(app, notifyIfStale = false)
             FrameRecorderService.syncWithSettings(
                 getApplication(),
                 settings.frameRecordingEnabled,
@@ -2165,6 +2358,8 @@ class UsageViewModel(application: Application) : AndroidViewModel(application) {
 
     private companion object {
         const val RESUME_REFRESH_STALE_MS = 60_000L
+        /** 名单开着但尚未绑定：冷启动常见，等一会儿再认定失效 */
+        const val STALE_CONFIRM_DELAY_MS = 3_500L
     }
 }
 

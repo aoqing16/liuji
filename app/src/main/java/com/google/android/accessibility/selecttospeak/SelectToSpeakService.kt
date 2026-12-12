@@ -10,11 +10,13 @@ import android.os.Looper
 import android.provider.Settings
 import android.text.TextUtils
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.liuji.xiaoqi.data.frame.FrameJson
 import com.liuji.xiaoqi.data.frame.FrameTextNode
 import com.liuji.xiaoqi.data.frame.UiFrameSnapshot
+import com.liuji.xiaoqi.frame.AccessibilityWatchdog
 import com.liuji.xiaoqi.frame.FrameRecorderService
 
 /**
@@ -35,6 +37,7 @@ class SelectToSpeakService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         applyEventDrivenMode(eventDrivenEnabled)
+        AccessibilityWatchdog.onServiceConnected(applicationContext)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -248,9 +251,19 @@ class SelectToSpeakService : AccessibilityService() {
             instance?.applyEventDrivenMode(enabled)
         }
 
-        fun isEnabled(context: Context): Boolean {
-            if (instance != null) return true
-            val expected = ComponentName(context, SelectToSpeakService::class.java)
+        private fun expectedComponent(context: Context): ComponentName =
+            ComponentName(context, SelectToSpeakService::class.java)
+
+        private fun matchesExpected(cn: ComponentName, expected: ComponentName): Boolean {
+            if (cn == expected || cn.flattenToString() == expected.flattenToString()) return true
+            return cn.packageName == expected.packageName &&
+                (cn.className == expected.className ||
+                    cn.className.endsWith(".SelectToSpeakService"))
+        }
+
+        /** 系统 Secure 名单里仍挂着本服务（开关可能显示开，但不代表已绑定）。 */
+        fun isListedInSecureSettings(context: Context): Boolean {
+            val expected = expectedComponent(context)
             val enabled = Settings.Secure.getString(
                 context.contentResolver,
                 Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
@@ -261,19 +274,43 @@ class SelectToSpeakService : AccessibilityService() {
                 val raw = splitter.next().trim()
                 if (raw.isEmpty()) continue
                 val cn = ComponentName.unflattenFromString(raw) ?: continue
-                if (cn == expected || cn.flattenToString() == expected.flattenToString()) {
-                    return true
-                }
-                // 部分 ROM 用短类名或完整类名，再比一次 className
-                if (cn.packageName == expected.packageName &&
-                    (cn.className == expected.className ||
-                        cn.className.endsWith(".SelectToSpeakService"))
-                ) {
-                    return true
-                }
+                if (matchesExpected(cn, expected)) return true
             }
             return false
         }
+
+        /** AccessibilityManager 认为当前已绑定的服务列表中是否含本服务。 */
+        fun isBoundInManager(context: Context): Boolean {
+            val am = context.getSystemService(AccessibilityManager::class.java) ?: return false
+            val expected = expectedComponent(context)
+            val list = am.getEnabledAccessibilityServiceList(
+                AccessibilityServiceInfo.FEEDBACK_ALL_MASK,
+            ) ?: return false
+            return list.any { info ->
+                val si = info.resolveInfo?.serviceInfo ?: return@any false
+                matchesExpected(ComponentName(si.packageName, si.name), expected)
+            }
+        }
+
+        /** 本进程内服务是否已 onServiceConnected（最可靠）。 */
+        fun isServiceConnected(): Boolean = instance != null
+
+        /**
+         * 真正可用：本进程已连接，或系统绑定列表含本服务。
+         * 画面记录等能力应以此为准，不要只看 Secure 名单。
+         */
+        fun isOperational(context: Context): Boolean =
+            instance != null || isBoundInManager(context)
+
+        /**
+         * 假开着：设置名单仍开着，但服务未真正绑定（开机/被杀后的典型状态）。
+         * 需引导用户在系统无障碍中关掉再打开「留迹画面记录」。
+         */
+        fun isStaleEnabled(context: Context): Boolean =
+            isListedInSecureSettings(context) && !isOperational(context)
+
+        /** @deprecated 语义易混淆；请用 [isOperational] / [isListedInSecureSettings] / [isStaleEnabled] */
+        fun isEnabled(context: Context): Boolean = isOperational(context)
 
         /** 系统仍挂着旧服务组件时，引导用户改开「留迹画面记录」 */
         fun isLegacyServiceListed(context: Context): Boolean {

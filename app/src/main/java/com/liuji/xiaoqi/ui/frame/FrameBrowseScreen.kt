@@ -1,9 +1,15 @@
 package com.liuji.xiaoqi.ui.frame
 
 import android.graphics.drawable.Drawable
+import android.os.Build
+import android.view.HapticFeedbackConstants
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -12,9 +18,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.CircularProgressIndicator
@@ -23,6 +30,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -30,7 +38,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -41,11 +52,17 @@ import com.liuji.xiaoqi.ui.FrameSearchDateMode
 import com.liuji.xiaoqi.ui.FrameSearchScope
 import com.liuji.xiaoqi.ui.components.AppUsageGrid
 import com.liuji.xiaoqi.ui.theme.Accent
+import com.liuji.xiaoqi.ui.theme.AccentSoft
 import com.liuji.xiaoqi.ui.theme.CardBackground
 import com.liuji.xiaoqi.ui.theme.PageBackground
 import com.liuji.xiaoqi.ui.theme.Space
 import com.liuji.xiaoqi.ui.theme.TextMuted
 import com.liuji.xiaoqi.ui.theme.TextStrong
+
+/** 画面记录顶部「最近使用」伪分类 id（非用户真实分类）。 */
+internal const val FRAME_BROWSE_RECENT_ID = "__recent__"
+
+private const val FRAME_BROWSE_APP_LIMIT = 8
 
 data class FrameBrowseCategory(
     val categoryId: String,
@@ -101,12 +118,22 @@ fun FrameBrowseScreen(
     onSearchSingleDayChange: (Long) -> Unit,
     onSearchDateRangeChange: (Long, Long) -> Unit,
     onAppClick: (AppUsageItem) -> Unit,
+    onReorderCategories: (List<String>) -> Unit,
     onOpenSettings: () -> Unit,
     iconLoader: (String) -> Drawable?,
 ) {
     var showSearchDialog by remember { mutableStateOf(false) }
     var showAppPicker by remember { mutableStateOf(false) }
     var appPickerSingle by remember { mutableStateOf(false) }
+    val recentCategory = remember(categories) {
+        categories.firstOrNull { it.categoryId == FRAME_BROWSE_RECENT_ID }
+    }
+    var reorderableOrder by remember {
+        mutableStateOf(categories.filter { it.categoryId != FRAME_BROWSE_RECENT_ID })
+    }
+    LaunchedEffect(categories) {
+        reorderableOrder = categories.filter { it.categoryId != FRAME_BROWSE_RECENT_ID }
+    }
     val singleSearchLabel = remember(searchScope, searchPackages, searchCategories) {
         if (searchScope != FrameSearchScope.CURRENT) {
             null
@@ -264,21 +291,91 @@ fun FrameBrowseScreen(
                 }
             }
             else -> {
-                Column(
-                    Modifier
+                val listState = rememberLazyListState()
+                val view = LocalView.current
+                val pinnedCount = if (recentCategory != null) 1 else 0
+                val canReorder = reorderableOrder.size > 1
+                val dragDropState = rememberFrameBrowseDragDropState(
+                    lazyListState = listState,
+                    pinnedCount = pinnedCount,
+                    onMove = { from, to ->
+                        val fromOrd = from - pinnedCount
+                        val toOrd = to - pinnedCount
+                        if (fromOrd !in reorderableOrder.indices ||
+                            toOrd !in reorderableOrder.indices
+                        ) {
+                            return@rememberFrameBrowseDragDropState
+                        }
+                        reorderableOrder = reorderableOrder.toMutableList().also { list ->
+                            list.add(toOrd, list.removeAt(fromOrd))
+                        }
+                    },
+                    onDragEnd = {
+                        onReorderCategories(reorderableOrder.map { it.categoryId })
+                    },
+                    onDragActivated = {
+                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            view.performHapticFeedback(HapticFeedbackConstants.GESTURE_START)
+                        }
+                    },
+                )
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
                         .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                        .then(
+                            if (canReorder) {
+                                Modifier.frameBrowseDragContainer(dragDropState)
+                            } else {
+                                Modifier
+                            },
+                        ),
+                    contentPadding = PaddingValues(
+                        start = 16.dp,
+                        end = 16.dp,
+                        top = 8.dp,
+                        bottom = 24.dp,
+                    ),
                     verticalArrangement = Arrangement.spacedBy(Space.md),
                 ) {
-                    categories.forEach { cat ->
-                        FrameBrowseCategorySection(
-                            category = cat,
-                            iconLoader = iconLoader,
-                            onAppClick = onAppClick,
-                        )
+                    if (recentCategory != null) {
+                        item(key = FRAME_BROWSE_RECENT_ID, contentType = "recent") {
+                            FrameBrowseCategorySection(
+                                category = recentCategory,
+                                iconLoader = iconLoader,
+                                onAppClick = onAppClick,
+                                isDragging = false,
+                            )
+                        }
                     }
-                    Spacer(Modifier.height(24.dp))
+                    itemsIndexed(
+                        items = reorderableOrder,
+                        key = { _, cat -> cat.categoryId },
+                        contentType = { _, _ -> "category" },
+                    ) { index, cat ->
+                        val listIndex = index + pinnedCount
+                        if (canReorder) {
+                            FrameBrowseDraggableItem(
+                                dragDropState = dragDropState,
+                                index = listIndex,
+                            ) { isDragging ->
+                                FrameBrowseCategorySection(
+                                    category = cat,
+                                    iconLoader = iconLoader,
+                                    onAppClick = onAppClick,
+                                    isDragging = isDragging,
+                                )
+                            }
+                        } else {
+                            FrameBrowseCategorySection(
+                                category = cat,
+                                iconLoader = iconLoader,
+                                onAppClick = onAppClick,
+                                isDragging = false,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -290,8 +387,41 @@ private fun FrameBrowseCategorySection(
     category: FrameBrowseCategory,
     iconLoader: (String) -> Drawable?,
     onAppClick: (AppUsageItem) -> Unit,
+    isDragging: Boolean,
 ) {
-    Column(Modifier.fillMaxWidth()) {
+    val shape = RoundedCornerShape(16.dp)
+    val elevation by animateDpAsState(
+        targetValue = if (isDragging) 14.dp else 0.dp,
+        label = "browse-drag-elevation",
+    )
+    val dim by animateFloatAsState(
+        targetValue = if (isDragging) 1f else 0f,
+        label = "browse-drag-dim",
+    )
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .shadow(elevation, shape, clip = false)
+            .clip(shape)
+            .background(
+                if (isDragging) {
+                    AccentSoft.copy(alpha = 0.55f)
+                } else {
+                    Color.Transparent
+                },
+            )
+            .then(
+                if (isDragging) {
+                    Modifier.border(2.dp, Accent, shape)
+                } else {
+                    Modifier
+                },
+            )
+            .graphicsLayer {
+                alpha = 1f - dim * 0.02f
+            }
+            .padding(if (isDragging) 8.dp else 0.dp),
+    ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Spacer(
                 Modifier
@@ -305,11 +435,24 @@ private fun FrameBrowseCategorySection(
                 color = TextStrong,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
             )
+            if (isDragging) {
+                Text(
+                    text = "拖动排序中",
+                    color = Accent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
         }
         Spacer(Modifier.size(6.dp))
         Text(
-            text = "近 7 天 ${category.totalFrameCount} 帧 · ${category.apps.size} 个应用",
+            text = if (category.categoryId == FRAME_BROWSE_RECENT_ID) {
+                "最近画面 · ${category.apps.size} 个应用"
+            } else {
+                "近 7 天 ${category.totalFrameCount} 帧 · ${category.apps.size} 个应用"
+            },
             color = TextMuted,
             fontSize = 13.sp,
         )
@@ -324,7 +467,7 @@ private fun FrameBrowseCategorySection(
             AppUsageGrid(
                 apps = category.apps,
                 iconLoader = iconLoader,
-                defaultLimit = 50,
+                defaultLimit = FRAME_BROWSE_APP_LIMIT,
                 onAppClick = onAppClick,
                 valueText = { "${it.millis} 帧" },
             )

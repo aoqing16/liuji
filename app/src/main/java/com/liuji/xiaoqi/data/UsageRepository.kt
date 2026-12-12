@@ -744,6 +744,9 @@ class UsageRepository(private val context: Context) {
 
     suspend fun distinctFramePackages(): List<String> = dao.distinctFramePackages()
 
+    suspend fun recentFramePackages(limit: Int = 8): List<String> =
+        dao.recentFramePackages(limit)
+
     /** 与 [loadSummary] 同一时间窗的全部帧（小窗可用；周/月导出请用 [loadExportFrameTexts]） */
     suspend fun loadFramesForPeriod(period: StatsPeriod, offset: Int): List<UiFrameSnapshot> {
         val today = LocalDate.now(zoneId)

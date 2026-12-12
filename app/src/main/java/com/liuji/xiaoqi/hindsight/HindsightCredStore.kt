@@ -2,22 +2,12 @@ package com.liuji.xiaoqi.hindsight
 
 import android.content.Context
 import androidx.core.content.edit
-import androidx.security.crypto.EncryptedSharedPreferences
-import androidx.security.crypto.MasterKeys
+import com.liuji.xiaoqi.data.SecurePrefs
 
 class HindsightCredStore(context: Context) {
     private val app = context.applicationContext
 
-    private val prefs by lazy {
-        val masterKeyAlias = MasterKeys.getOrCreate(MasterKeys.AES256_GCM_SPEC)
-        EncryptedSharedPreferences.create(
-            "hindsight_webdav_secure",
-            masterKeyAlias,
-            app,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-        )
-    }
+    private val prefs by lazy { SecurePrefs.open(app, "hindsight_webdav_secure") }
 
     fun load(): WebDavAccount = WebDavAccount(
         url = prefs.getString(KEY_URL, WebDavAccount.DEFAULT_URL) ?: WebDavAccount.DEFAULT_URL,

@@ -178,6 +178,31 @@ class CategoryRepository(context: Context) {
         if (deleted == 0) error("无法删除该分类")
     }
 
+    /** 按给定 id 顺序重写 sort_order；未出现在列表中的分类顺延到末尾。 */
+    suspend fun reorderCategories(orderedIds: List<String>) {
+        ensureSeeded()
+        if (orderedIds.isEmpty()) return
+        val all = dao.getAllCategories().associateBy { it.id }
+        val seen = LinkedHashSet<String>()
+        val updated = ArrayList<UserCategoryEntity>(all.size)
+        orderedIds.forEachIndexed { index, id ->
+            val row = all[id] ?: return@forEachIndexed
+            if (!seen.add(id)) return@forEachIndexed
+            updated += row.copy(sortOrder = index)
+        }
+        var next = seen.size
+        all.values
+            .filter { it.id !in seen }
+            .sortedWith(compareBy({ it.sortOrder }, { it.name }))
+            .forEach { row ->
+                updated += row.copy(sortOrder = next++)
+            }
+        if (updated.isNotEmpty()) {
+            dao.upsertCategories(updated)
+            CategoryRegistry.updateFromDb(dao.getAllCategories())
+        }
+    }
+
     suspend fun assignApp(packageName: String, categoryId: String, label: String) {
         ensureSeeded()
         dao.getCategory(categoryId) ?: error("分类不存在")

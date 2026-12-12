@@ -32,6 +32,8 @@ import com.liuji.xiaoqi.ui.categories.CategoriesScreen
 import com.liuji.xiaoqi.ui.categories.CategoryEditorDialog
 import com.liuji.xiaoqi.ui.categories.DeleteCategoryConfirmDialog
 import com.liuji.xiaoqi.ui.category.CategoryUsageDetailScreen
+import com.liuji.xiaoqi.ui.AccessibilityPromptKind
+import com.liuji.xiaoqi.ui.dashboard.AccessibilityPermissionDialog
 import com.liuji.xiaoqi.ui.dashboard.DashboardScreen
 import com.liuji.xiaoqi.ui.dashboard.PermissionScreen
 import com.liuji.xiaoqi.ui.frame.FrameBrowseScreen
@@ -137,6 +139,18 @@ class MainActivity : ComponentActivity() {
                     }
                     lifecycleOwner.lifecycle.addObserver(observer)
                     onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                }
+
+                if (state.accessibilityPrompt != AccessibilityPromptKind.NONE &&
+                    !state.accessibilityPromptDismissed
+                ) {
+                    AccessibilityPermissionDialog(
+                        kind = state.accessibilityPrompt,
+                        onOpenSettings = {
+                            startActivity(viewModel.openAccessibilitySettingsFromPrompt())
+                        },
+                        onDismiss = viewModel::dismissAccessibilityPrompt,
+                    )
                 }
 
                 LaunchedEffect(viewModel) {
@@ -256,7 +270,9 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    !state.hasPermission && state.dataSource == DataSource.PHONE -> {
+                    state.permissionResolved &&
+                        !state.hasPermission &&
+                        state.dataSource == DataSource.PHONE -> {
                         PermissionScreen(
                             onOpenSettings = {
                                 startActivity(viewModel.openUsageAccessSettings())
@@ -357,6 +373,7 @@ class MainActivity : ComponentActivity() {
                                             onSearchSingleDayChange = viewModel::setFrameSearchSingleDay,
                                             onSearchDateRangeChange = viewModel::setFrameSearchDateRange,
                                             onAppClick = viewModel::openAppFramesLast7Days,
+                                            onReorderCategories = viewModel::reorderFrameBrowseCategories,
                                             onOpenSettings = viewModel::openSettings,
                                             iconLoader = viewModel::appIcon,
                                         )
@@ -453,6 +470,7 @@ private fun AppSettingsContent(
         frameEnabled = state.frameRecordingEnabled,
         frameInterval = state.frameInterval,
         accessibilityEnabled = state.accessibilityEnabled,
+        accessibilityStale = state.accessibilityStale,
         accessibilityLegacyListed = state.accessibilityLegacyListed,
         frameCount = state.frameCount,
         webDavAccount = state.webDavAccount,

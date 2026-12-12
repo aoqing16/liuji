@@ -274,6 +274,17 @@ interface UsageDao {
     @Query("SELECT DISTINCT package_name FROM ui_frames")
     suspend fun distinctFramePackages(): List<String>
 
+    /** 按最近一帧时间倒序取包名（画面记录「最近使用」）。 */
+    @Query(
+        """
+        SELECT package_name FROM ui_frames
+        GROUP BY package_name
+        ORDER BY MAX(captured_at) DESC
+        LIMIT :limit
+        """,
+    )
+    suspend fun recentFramePackages(limit: Int): List<String>
+
     /** FTS / LIKE 分页；SQL 由 FrameFtsQuery 组装 */
     @RawQuery
     suspend fun searchFramesRaw(query: SupportSQLiteQuery): List<FrameSearchPageRow>

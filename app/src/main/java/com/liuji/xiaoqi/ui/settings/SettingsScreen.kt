@@ -66,6 +66,7 @@ import com.liuji.xiaoqi.ui.theme.Stroke
 import com.liuji.xiaoqi.ui.theme.TextMuted
 import com.liuji.xiaoqi.ui.theme.TextStrong
 import com.liuji.xiaoqi.ui.theme.ThemeMode
+import com.liuji.xiaoqi.ui.theme.Warning
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -75,6 +76,7 @@ fun SettingsScreen(
     frameEnabled: Boolean,
     frameInterval: FrameInterval,
     accessibilityEnabled: Boolean,
+    accessibilityStale: Boolean = false,
     accessibilityLegacyListed: Boolean = false,
     frameCount: Long,
     webDavAccount: WebDavAccount,
@@ -272,19 +274,26 @@ fun SettingsScreen(
                         text = when {
                             accessibilityEnabled ->
                                 "已开启「留迹画面记录」。帧视图与文档视图可读取界面文字与位置；点击开关可前往系统设置关闭。"
+                            accessibilityStale ->
+                                "无障碍已失效：系统开关可能仍显示开启，但服务未连接。请点右侧开关进入设置，先关掉再打开「留迹画面记录」。"
                             accessibilityLegacyListed ->
                                 "请到系统无障碍中开启「留迹画面记录」。检测到仍挂着旧的「留迹」项：请先关闭旧项，再打开「留迹画面记录」（微信等应用需本项才能正确读字）。"
                             else ->
                                 "请到系统无障碍中开启「留迹画面记录」（不是仅显示「留迹」的旧项）。用于帧视图读界面文字；微信等混淆节点的应用依赖此项。"
                         },
-                        color = if (accessibilityEnabled) TextMuted else Accent,
+                        color = when {
+                            accessibilityEnabled -> TextMuted
+                            accessibilityStale -> Warning
+                            else -> Accent
+                        },
                         fontSize = 12.sp,
                         lineHeight = 18.sp,
                         modifier = Modifier.padding(top = Space.xs, end = Space.sm),
                     )
                 }
                 Switch(
-                    checked = accessibilityEnabled,
+                    // 假开着时仍显示为「开」，与系统页一致，避免误以为已关
+                    checked = accessibilityEnabled || accessibilityStale,
                     onCheckedChange = { onOpenAccessibility() },
                 )
             }
@@ -314,7 +323,7 @@ fun SettingsScreen(
                     checked = frameEnabled,
                     onCheckedChange = { enabled ->
                         onToggleFrame(enabled)
-                        if (enabled && !accessibilityEnabled) {
+                        if (enabled && (!accessibilityEnabled || accessibilityStale)) {
                             onOpenAccessibility()
                         }
                     },

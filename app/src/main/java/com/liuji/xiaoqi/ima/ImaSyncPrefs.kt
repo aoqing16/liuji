@@ -2,8 +2,7 @@ package com.liuji.xiaoqi.ima
 
 import android.content.Context
 import androidx.core.content.edit
-import androidx.security.crypto.EncryptedSharedPreferences
-import androidx.security.crypto.MasterKeys
+import com.liuji.xiaoqi.data.SecurePrefs
 import org.json.JSONObject
 
 data class ImaDaySyncState(
@@ -34,16 +33,7 @@ data class ImaSyncConfig(
 class ImaSyncPrefs(context: Context) {
     private val app = context.applicationContext
 
-    private val prefs by lazy {
-        val masterKeyAlias = MasterKeys.getOrCreate(MasterKeys.AES256_GCM_SPEC)
-        EncryptedSharedPreferences.create(
-            "ima_sync_secure",
-            masterKeyAlias,
-            app,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-        )
-    }
+    private val prefs by lazy { SecurePrefs.open(app, "ima_sync_secure") }
 
     fun loadConfig(): ImaSyncConfig = ImaSyncConfig(
         clientId = prefs.getString(KEY_CLIENT_ID, "").orEmpty(),

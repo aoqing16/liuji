@@ -42,6 +42,7 @@ import com.liuji.xiaoqi.ui.theme.SurfaceChip
 import com.liuji.xiaoqi.ui.theme.TextMuted
 import com.liuji.xiaoqi.ui.theme.TextStrong
 import com.liuji.xiaoqi.ui.theme.TextTimeFaint
+import com.liuji.xiaoqi.ui.theme.Warning
 import com.liuji.xiaoqi.ui.util.formatDuration
 import com.liuji.xiaoqi.ui.util.formatDurationPrecise
 import java.time.Instant
@@ -125,6 +126,32 @@ fun clipTimeline(items: List<TimelineItem>, rangeStart: Long, rangeEnd: Long): L
         if (e > s) item.copy(startMillis = s, endMillis = e) else null
     }
 
+private sealed interface TimelineRowEntry {
+    data class Session(val item: TimelineItem) : TimelineRowEntry
+    data class ScreenOff(
+        val startMillis: Long,
+        val endMillis: Long,
+    ) : TimelineRowEntry {
+        val durationMillis: Long get() = (endMillis - startMillis).coerceAtLeast(0L)
+    }
+}
+
+/** 相邻会话离开→下一次进入的空隙视为息屏（≥1 秒才展示）。 */
+private fun expandTimelineWithScreenOff(items: List<TimelineItem>): List<TimelineRowEntry> {
+    if (items.isEmpty()) return emptyList()
+    val out = ArrayList<TimelineRowEntry>(items.size * 2)
+    for (i in items.indices) {
+        out += TimelineRowEntry.Session(items[i])
+        if (i >= items.lastIndex) continue
+        val gapStart = items[i].endMillis
+        val gapEnd = items[i + 1].startMillis
+        if (gapEnd - gapStart >= 1_000L) {
+            out += TimelineRowEntry.ScreenOff(gapStart, gapEnd)
+        }
+    }
+    return out
+}
+
 fun LazyListScope.timelineItems(
     items: List<TimelineItem>,
     granularity: TimelineGranularity = TimelineGranularity.SECOND,
@@ -143,12 +170,30 @@ fun LazyListScope.timelineItems(
         return
     }
     if (granularity == TimelineGranularity.SECOND) {
+        val rows = expandTimelineWithScreenOff(items)
         items(
-            items = items,
-            key = { "${it.packageName}-${it.startMillis}-${it.endMillis}" },
-            contentType = { "timeline" },
-        ) { item ->
-            TimelineSessionRow(item = item, iconLoader = iconLoader)
+            items = rows,
+            key = { row ->
+                when (row) {
+                    is TimelineRowEntry.Session ->
+                        "s-${row.item.packageName}-${row.item.startMillis}-${row.item.endMillis}"
+                    is TimelineRowEntry.ScreenOff ->
+                        "off-${row.startMillis}-${row.endMillis}"
+                }
+            },
+            contentType = { row ->
+                when (row) {
+                    is TimelineRowEntry.Session -> "timeline"
+                    is TimelineRowEntry.ScreenOff -> "screen-off"
+                }
+            },
+        ) { row ->
+            when (row) {
+                is TimelineRowEntry.Session ->
+                    TimelineSessionRow(item = row.item, iconLoader = iconLoader)
+                is TimelineRowEntry.ScreenOff ->
+                    TimelineScreenOffRow(durationMillis = row.durationMillis)
+            }
         }
         return
     }
@@ -271,6 +316,42 @@ private fun TimelineBucketRow(
                 modifier = Modifier.size(20.dp),
             )
         }
+    }
+}
+
+@Composable
+private fun TimelineScreenOffRow(durationMillis: Long) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.width(20.dp),
+        ) {
+            Spacer(
+                Modifier
+                    .width(2.dp)
+                    .height(10.dp)
+                    .background(Warning.copy(alpha = 0.4f)),
+            )
+            TimelineDot(Warning)
+            Spacer(
+                Modifier
+                    .width(2.dp)
+                    .height(10.dp)
+                    .background(Warning.copy(alpha = 0.4f)),
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Text(
+            text = "息屏 ${formatDurationPrecise(durationMillis)}",
+            color = Warning,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+        )
     }
 }
 

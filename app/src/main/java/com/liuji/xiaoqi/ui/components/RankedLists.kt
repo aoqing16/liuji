@@ -159,7 +159,11 @@ fun AppUsageGrid(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    text = if (expanded) "收起" else "展示更多（还有 ${apps.size - defaultLimit} 个）",
+                    text = if (expanded) {
+                        "收起"
+                    } else {
+                        "更多（还有 ${apps.size - defaultLimit} 个）"
+                    },
                     color = Accent,
                 )
             }
